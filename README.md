@@ -1,9 +1,24 @@
 ## FruitJuice
-- Work in progress battery bridge for iOS Devices
 
-- Driver: Creates dummy device in /sys/class/power_supply to UPower track it.
-- Daemon: Fills the information over Wi-Fi using netmuxd.
+- **Driver** (`fruitjuice-dkms`): creates a dummy device in `/sys/class/power_supply` so UPower can track it.
+- **Daemon** (`fruitjuiced`): fills the information in over Wi-Fi using `netmuxd`.
 
-- Device trust setup and Netmuxd Setup is required.
+## Requirements
 
-Any feedback is welcome.
+- DKMS and the headers for your running kernel
+- `netmuxd` (system daemon), for the Wi-Fi transport
+- iOS device paired and trusted with this machine
+
+## Pairing / trust
+
+The daemon talks to iOS devices through the Apple usbmuxd/companion stack, so the
+device has to be paired and trusted first. If you have `idevicepair` from the
+`libimobiledevice` tools installed, pair and trust the device with it:
+
+```
+idevicepair pair
+idevicepair validate
+```
+
+If you use a different `idevice`/`libimobiledevice` based tool, use its equivalent pairing/trust action there.
+The daemon will not talk to an untrusted device.

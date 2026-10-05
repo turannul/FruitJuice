@@ -1,17 +1,25 @@
-use idevice::provider::UsbmuxdProvider;
-use idevice::usbmuxd::UsbmuxdAddr;
-use std::collections::HashMap;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-
-use idevice::IdeviceService;
-use idevice::services::lockdown::LockdownClient;
-
 use crate::battery::{BatteryStats, query_battery, spawn_battery_observer};
 use crate::companion::{
     CompanionDeviceData, mask_udid, query_all_companions, query_companion_battery,
 };
-use crate::sysfs::{SysfsDeviceUpdate, SysfsNodes, remove_sysfs_device, update_sysfs_device};
+use crate::snapshot::DeviceSnapshot;
+use crate::sysfs::{SysfsDeviceUpdate, SysfsNodes, remove_sysfs_device, update_from_snapshot};
+use idevice::IdeviceService;
+use idevice::provider::UsbmuxdProvider;
+use idevice::services::lockdown::LockdownClient;
+use idevice::usbmuxd::UsbmuxdAddr;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+pub static NOISY: AtomicBool = AtomicBool::new(false);
+
+fn chg(args: std::fmt::Arguments) {
+    if NOISY.load(Ordering::Relaxed) {
+        println!("[CHG] {args}");
+    }
+}
 
 fn conn_mode(connections: &HashMap<u32, String>) -> &'static str {
     match connections.values().any(|c| c == "USB") {
@@ -79,22 +87,31 @@ pub async fn query_device_info(
         }
     }
 
-    let dev_name = dev_name.unwrap_or_else(|| "iPhone".to_string());
-    let product_type = product_type.unwrap_or_default();
-    let hardware_model = hardware_model.unwrap_or_default();
-    let os_version = os_version.unwrap_or_default();
-    let dev_class = dev_class.unwrap_or_else(|| "iPhone".to_string());
+    let dev_name = match dev_name {
+        Some(s) => s,
+        None => "iPhone".to_string(),
+    };
+    let product_type = product_type.map_or_else(String::new, String::from);
+    let hardware_model = hardware_model.map_or_else(String::new, String::from);
+    let os_version = os_version.map_or_else(String::new, String::from);
+    let dev_class = match dev_class {
+        Some(s) => s,
+        None => "iPhone".to_string(),
+    };
 
-    let model_name = self_reported_model
+    let model_name = match self_reported_model
         .map(String::from)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
+    {
+        Some(s) => s,
+        None => {
             if !product_type.is_empty() {
                 product_type.clone()
             } else {
                 dev_class.clone()
             }
-        });
+        }
+    };
 
     let class = match () {
         _ if model_name.contains("iPad") || dev_class == "iPad" => "iPad",
@@ -119,6 +136,7 @@ pub async fn query_device_info(
     }
 }
 
+#[derive(Debug)]
 pub enum DaemonEvent {
     Attached {
         dev_id: u32,
@@ -131,6 +149,7 @@ pub enum DaemonEvent {
     BatteryPush {
         udid: String,
     },
+    MuxConnected,
     MuxDisconnected,
 }
 
@@ -147,6 +166,8 @@ pub struct DeviceState {
     pub connections: HashMap<u32, String>,
     pub last_cap: u8,
     pub last_status: String,
+    pub last_stats: BatteryStats,
+    pub queried: bool,
     pub observer: Option<JoinHandle<()>>,
     pub companions: Vec<String>,
 }
@@ -180,10 +201,11 @@ impl DeviceState {
             changes.push(format!("{} >> {}", self.last_status, stats.status));
         }
         if !changes.is_empty() {
-            println!("[CHG] {} {}", self.display_name, changes.join(" "));
+            chg(format_args!("{} {}", self.display_name, changes.join(" ")));
             self.last_cap = stats.cap;
             self.last_status = stats.status.clone();
         }
+        self.last_stats = stats.clone();
     }
 }
 
@@ -223,11 +245,10 @@ impl<'a> DeviceManager<'a> {
         let dev_name = format!("fj_{}_{}", class, watch_udid);
 
         let cap = match comp_data.battery_cap {
-            0 => self
-                .devices
-                .get(&watch_udid)
-                .map(|d| d.last_cap)
-                .unwrap_or(0),
+            0 => match self.devices.get(&watch_udid) {
+                Some(d) => d.last_cap,
+                None => 0,
+            },
             c => c,
         };
 
@@ -239,8 +260,8 @@ impl<'a> DeviceManager<'a> {
         );
 
         if let Some(state) = self.devices.get_mut(&watch_udid) {
-            let update = state.to_sysfs_update(&watch_udid, &stats);
-            update_sysfs_device(&update, &self.sysfs_nodes, &mut self.registered_devices);
+            let snapshot = DeviceSnapshot::companion(state, &watch_udid, &stats);
+            update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
             state.log_battery_changes(&stats);
             return;
         }
@@ -249,38 +270,46 @@ impl<'a> DeviceManager<'a> {
             "[NEW] {} ({}) {}% [{}]",
             comp_data.device_name, model_name, cap, stats.status
         );
-        let update = SysfsDeviceUpdate {
-            dev_name: &dev_name,
-            class: &class,
-            udid: &watch_udid,
-            device_name: &comp_data.device_name,
-            device_model: &model_name,
-            model_detail: &model_detail,
-            hardware_model: &hw_model,
-            os_version: &comp_data.product_version,
-            product_type: &comp_data.model_code,
-            stats: &stats,
+        let new_state = DeviceState {
+            dev_name,
+            display_name: comp_data.device_name.clone(),
+            model_readable: model_name,
+            model_detail,
+            hardware_model: hw_model,
+            class,
+            os_version: comp_data.product_version.clone(),
+            product_type: comp_data.model_code.clone(),
+            provider: parent_provider.clone(),
+            connections: HashMap::new(),
+            last_cap: cap,
+            last_status: stats.status.clone(),
+            last_stats: stats.clone(),
+            queried: true,
+            observer: None,
+            companions: Vec::new(),
         };
-        update_sysfs_device(&update, &self.sysfs_nodes, &mut self.registered_devices);
-        self.devices.insert(
-            watch_udid,
-            DeviceState {
-                dev_name,
-                display_name: comp_data.device_name.clone(),
-                model_readable: model_name,
-                model_detail,
-                hardware_model: hw_model,
-                class,
-                os_version: comp_data.product_version.clone(),
-                product_type: comp_data.model_code.clone(),
-                provider: parent_provider.clone(),
-                connections: HashMap::new(),
-                last_cap: cap,
-                last_status: stats.status,
-                observer: None,
-                companions: Vec::new(),
-            },
-        );
+        let snapshot = DeviceSnapshot::companion(&new_state, &watch_udid, &stats);
+        update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
+        self.devices.insert(watch_udid, new_state);
+    }
+
+    pub fn snapshots(&self) -> Vec<DeviceSnapshot> {
+        self.devices
+            .iter()
+            .map(|(udid, state)| {
+                let mut snapshot = DeviceSnapshot::new(state, udid, &state.last_stats);
+                if let Some(parent) = self
+                    .devices
+                    .iter()
+                    .find(|(_, s)| s.companions.iter().any(|c| c == udid))
+                    .map(|(parent_udid, _)| parent_udid.clone())
+                {
+                    snapshot.parent_udid = Some(parent);
+                    snapshot.is_companion = true;
+                }
+                snapshot
+            })
+            .collect()
     }
 
     pub async fn handle_attached(
@@ -307,10 +336,10 @@ impl<'a> DeviceManager<'a> {
             let new_conn = conn_mode(&state.connections);
 
             if prev_conn != new_conn {
-                println!(
-                    "[CHG] {} Connection: {} >> {}",
+                chg(format_args!(
+                    "{} Connection: {} >> {}",
                     state.display_name, prev_conn, new_conn
-                );
+                ));
                 if let Some(h) = state.observer.take() {
                     h.abort();
                 }
@@ -319,8 +348,12 @@ impl<'a> DeviceManager<'a> {
                 if new_conn == "Wired"
                     && let Some(stats) = query_battery(&provider).await
                 {
-                    let update = state.to_sysfs_update(&udid, &stats);
-                    update_sysfs_device(&update, &self.sysfs_nodes, &mut self.registered_devices);
+                    let snapshot = DeviceSnapshot::new(state, &udid, &stats);
+                    update_from_snapshot(
+                        &snapshot,
+                        &self.sysfs_nodes,
+                        &mut self.registered_devices,
+                    );
                     state.log_battery_changes(&stats);
                 }
             }
@@ -336,35 +369,39 @@ impl<'a> DeviceManager<'a> {
         let dev_name = format!("fj_{}_{}", model_info.class, udid);
 
         let Some(stats) = battery_stats else {
+            let state = self
+                .devices
+                .entry(udid.clone())
+                .or_insert_with(|| DeviceState {
+                    dev_name: format!("fj_Unknown_{udid}"),
+                    display_name: String::new(),
+                    model_readable: String::new(),
+                    model_detail: String::new(),
+                    hardware_model: model_info.hardware_model.clone(),
+                    class: model_info.class.clone(),
+                    os_version: String::new(),
+                    product_type: String::new(),
+                    provider: provider.clone(),
+                    connections: HashMap::new(),
+                    last_cap: 0,
+                    last_status: String::new(),
+                    last_stats: BatteryStats::unqueried_battery_stats(),
+                    queried: false,
+                    observer: None,
+                    companions: Vec::new(),
+                });
+            state.connections.insert(dev_id, conn_type);
+            eprintln!(
+                "[UNTRUSTED] [...{}] connected but not readable; pair and trust the device for battery details",
+                mask_udid(&udid)
+            );
             return;
         };
 
-        let health_str = stats.format_health();
-
         println!(
-            "[NEW] {} ({}) {}% [{}] (Health: {}, {} cycles, OS: {})",
-            model_info.display_name,
-            model_info.model_name,
-            stats.cap,
-            stats.status,
-            health_str,
-            stats.cycles,
-            model_info.os_version
+            "[NEW] {} ({}) {}% [{}]",
+            model_info.display_name, model_info.model_name, stats.cap, stats.status
         );
-
-        let update = SysfsDeviceUpdate {
-            dev_name: &dev_name,
-            class: &model_info.class,
-            udid: &udid,
-            device_name: &model_info.display_name,
-            device_model: &model_info.model_name,
-            model_detail: &model_info.model_detail,
-            hardware_model: &model_info.hardware_model,
-            os_version: &model_info.os_version,
-            product_type: &model_info.product_type,
-            stats: &stats,
-        };
-        update_sysfs_device(&update, &self.sysfs_nodes, &mut self.registered_devices);
 
         let observer = Some(spawn_battery_observer(provider.clone(), tx.clone()));
         let mut connections = HashMap::new();
@@ -373,25 +410,27 @@ impl<'a> DeviceManager<'a> {
         let companions = query_all_companions(&provider).await;
         let companion_udids: Vec<String> = companions.iter().map(|c| c.udid.clone()).collect();
 
-        self.devices.insert(
-            udid.clone(),
-            DeviceState {
-                dev_name,
-                display_name: model_info.display_name,
-                model_readable: model_info.model_name,
-                model_detail: model_info.model_detail,
-                hardware_model: model_info.hardware_model,
-                class: model_info.class,
-                os_version: model_info.os_version,
-                product_type: model_info.product_type,
-                provider: provider.clone(),
-                connections,
-                last_cap: stats.cap,
-                last_status: stats.status.clone(),
-                observer,
-                companions: companion_udids,
-            },
-        );
+        let new_state = DeviceState {
+            dev_name,
+            display_name: model_info.display_name,
+            model_readable: model_info.model_name,
+            model_detail: model_info.model_detail,
+            hardware_model: model_info.hardware_model,
+            class: model_info.class,
+            os_version: model_info.os_version,
+            product_type: model_info.product_type,
+            provider: provider.clone(),
+            connections,
+            last_cap: stats.cap,
+            last_status: stats.status.clone(),
+            last_stats: stats.clone(),
+            queried: true,
+            observer,
+            companions: companion_udids,
+        };
+        let snapshot = DeviceSnapshot::new(&new_state, &udid, &stats);
+        update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
+        self.devices.insert(udid.clone(), new_state);
 
         for comp in companions {
             self.register_or_update_companion(&comp, &provider);
@@ -442,7 +481,10 @@ impl<'a> DeviceManager<'a> {
         }
         let new_conn = conn_mode(&state.connections);
         if prev_conn != new_conn {
-            println!("[CHG] {} {} >> {}", state.display_name, prev_conn, new_conn);
+            chg(format_args!(
+                "{} {} >> {}",
+                state.display_name, prev_conn, new_conn
+            ));
             if let Some(h) = state.observer.take() {
                 h.abort();
             }
@@ -457,8 +499,8 @@ impl<'a> DeviceManager<'a> {
         let state = self.devices.get_mut(udid)?;
         let provider = state.provider.clone();
         if let Some(stats) = query_battery(&provider).await {
-            let update = state.to_sysfs_update(udid, &stats);
-            update_sysfs_device(&update, &self.sysfs_nodes, &mut self.registered_devices);
+            let snapshot = DeviceSnapshot::new(state, udid, &stats);
+            update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
             state.log_battery_changes(&stats);
         }
         Some((provider, state.companions.clone()))
@@ -470,7 +512,10 @@ impl<'a> DeviceManager<'a> {
         };
 
         if cap == 0 {
-            cap = self.devices.get(c_udid).map(|d| d.last_cap).unwrap_or(0);
+            cap = match self.devices.get(c_udid) {
+                Some(d) => d.last_cap,
+                None => 0,
+            };
         }
 
         let stats = BatteryStats::companion_synthetic(cap, is_charging, String::new(), None);
@@ -478,8 +523,8 @@ impl<'a> DeviceManager<'a> {
             return;
         };
 
-        let update = comp_state.to_sysfs_update(c_udid, &stats);
-        update_sysfs_device(&update, &self.sysfs_nodes, &mut self.registered_devices);
+        let snapshot = DeviceSnapshot::companion(comp_state, c_udid, &stats);
+        update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
         comp_state.log_battery_changes(&stats);
     }
 
