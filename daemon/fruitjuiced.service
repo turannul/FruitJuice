@@ -1,6 +1,7 @@
 [Unit]
 Description=FruitJuice: iDevice battery bridge service
 Documentation=https://github.com/turannul/fruitjuice
+ConditionPathExists=/dev/fruitjuice
 
 [Service]
 ExecStart=/usr/bin/fruitjuiced
