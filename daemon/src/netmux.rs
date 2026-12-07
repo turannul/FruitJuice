@@ -95,12 +95,6 @@ fn parse_network_address(addr: &[u8]) -> Option<std::net::IpAddr> {
     }
 }
 
-struct ListedDevice {
-    dev_id: u32,
-    udid: String,
-    conn_type: String,
-}
-
 fn event_conn_string(props: &plist::Dictionary) -> Option<String> {
     let conn_type_raw = props
         .get("ConnectionType")
@@ -114,39 +108,6 @@ fn event_conn_string(props: &plist::Dictionary) -> Option<String> {
             .map_or_else(|| "Network".to_string(), |ip| format!("Network({})", ip)),
         other => other.to_string(),
     })
-}
-
-fn parse_list_reply(body: &[u8]) -> Option<Vec<ListedDevice>> {
-    let msg: plist::Dictionary = plist::from_bytes(body).ok()?;
-    let list = msg.get("DeviceList")?.as_array()?;
-    let mut devices = Vec::new();
-    for entry in list {
-        let Some(entry) = entry.as_dictionary() else {
-            continue;
-        };
-        let dev_id = entry
-            .get("DeviceID")
-            .and_then(|v| v.as_unsigned_integer())
-            .map(|v| v as u32);
-        let props = entry.get("Properties").and_then(|v| v.as_dictionary());
-        if let (Some(dev_id), Some(props)) = (dev_id, props) {
-            let udid = props
-                .get("SerialNumber")
-                .and_then(|v| v.as_string())
-                .unwrap_or("")
-                .to_string();
-            if udid.is_empty() {
-                continue;
-            }
-            let conn_type = event_conn_string(props).unwrap_or_else(|| "Unknown".to_string());
-            devices.push(ListedDevice {
-                dev_id,
-                udid,
-                conn_type,
-            });
-        }
-    }
-    Some(devices)
 }
 
 fn attached_event_from_message(msg: &plist::Dictionary) -> Option<DaemonEvent> {
@@ -251,75 +212,6 @@ pub async fn run_usbmuxd_listener(tx: mpsc::UnboundedSender<DaemonEvent>) {
 
         println!("[*] Connected to netmuxd event stream");
         let _ = tx.send(DaemonEvent::MuxConnected);
-
-        let mut list_req = plist::Dictionary::new();
-        list_req.insert("MessageType".into(), "ListDevices".into());
-        list_req.insert("ClientVersionString".into(), "fruitjuice".into());
-        list_req.insert("kLibUSBMuxVersion".into(), 3.into());
-        let list_raw: Vec<u8> = RawPacket::new(list_req, 2, 8, 2).into();
-        if let Err(e) = socket.write_all(&list_raw).await {
-            eprintln!("[WARN] ListDevices request failed: {e}; relying on events only");
-        } else {
-            let mut replied = false;
-            for _ in 0..16 {
-                let body = match read_packet(&mut socket, Some(HANDSHAKE_TIMEOUT)).await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        eprintln!("[WARN] ListDevices read failed: {e}; relying on events only");
-                        break;
-                    }
-                };
-                let Ok(msg) = plist::from_bytes::<plist::Dictionary>(&body) else {
-                    if !replied {
-                        eprintln!("[WARN] ListDevices reply unparsable; relying on events only");
-                    }
-                    break;
-                };
-                match msg.get("MessageType").and_then(|v| v.as_string()) {
-                    Some("Attached") => {
-                        if let Some(ev) = attached_event_from_message(&msg) {
-                            let _ = tx.send(ev);
-                        }
-                        continue;
-                    }
-                    Some("Detached") => {
-                        if let Some(dev_id) = msg
-                            .get("DeviceID")
-                            .and_then(|v| v.as_unsigned_integer())
-                            .map(|v| v as u32)
-                        {
-                            let _ = tx.send(DaemonEvent::Detached { dev_id });
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                if !replied {
-                    match parse_list_reply(&body) {
-                        Some(devices) => {
-                            for d in devices {
-                                let _ = tx.send(DaemonEvent::Attached {
-                                    dev_id: d.dev_id,
-                                    udid: d.udid,
-                                    conn_type: d.conn_type,
-                                });
-                            }
-                            replied = true;
-                            break;
-                        }
-                        None => {
-                            eprintln!(
-                                "[WARN] ListDevices reply unparsable; relying on events only"
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-            if !replied {
-                eprintln!("[WARN] no ListDevices reply; relying on events only");
-            }
-        }
 
         loop {
             let body = match read_packet(&mut socket, None).await {

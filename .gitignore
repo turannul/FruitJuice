@@ -9,25 +9,13 @@ Cargo.lock
 *.mod
 *.order
 *.symvers
-.tmp_versions/
 .*.cmd
 .fruitjuice.*
 Module.symvers
 modules.order
-/pkg
-*.zst
-/fruitjuice
-src/fruitjuice/
 
 # Packaging
 *.pkg.tar.*
-/daemon/src/
-/daemon/pkg/
-/daemon/cargo-home/
-/app/pkg/
-/app/cargo-home/
-/mod/module/src/
-/mod/module/pkg/
-/mod/module/cargo-home/
-
-graphify-out/
+/pkg
+*.zst
+/fruitjuice

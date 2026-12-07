@@ -4,7 +4,7 @@ pub mod bus_service;
 pub mod companion;
 pub mod netmux;
 pub mod object_path;
+pub mod power_supply;
 pub mod snapshot;
 pub mod state;
-pub mod sysfs;
 pub mod transport;

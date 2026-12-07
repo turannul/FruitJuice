@@ -3,10 +3,8 @@ use fruitjuice::bus::SERVICE_NAME;
 use fruitjuice::bus_service::BusService;
 use fruitjuice::netmux::run_usbmuxd_listener;
 use fruitjuice::state::{DaemonEvent, DeviceManager, NOISY};
-use fruitjuice::sysfs::SysfsNodes;
 use std::env;
-use std::fs::File;
-use std::path::Path;
+use std::fs::OpenOptions;
 use std::process::exit;
 use std::sync::{Arc, Mutex};
 
@@ -29,23 +27,10 @@ async fn main() {
         NOISY.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    let a_node = "/sys/kernel/fruitjuice/add_device";
-    let r_node = "/sys/kernel/fruitjuice/remove_device";
-    let u_node = "/sys/kernel/fruitjuice/update_device";
-    let sysfs_nodes = SysfsNodes {
-        add: a_node,
-        update: u_node,
-    };
-
-    if !Path::new(a_node).exists() {
-        eprintln!("[ERR] module not found. Is fruitjuice module loaded?");
-        exit(1);
-    }
-
-    let _session = match File::open("/dev/fruitjuice") {
+    let control = match OpenOptions::new().write(true).open("/dev/fruitjuice") {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("[ERR] /dev/fruitjuice not found. Module not loaded, or older than 2.1.0.");
+            eprintln!("[ERR] /dev/fruitjuice not found. Is the fruitjuice module loaded?");
             exit(1);
         }
         Err(e) if e.raw_os_error() == Some(16) => {
@@ -58,7 +43,7 @@ async fn main() {
         }
     };
 
-    let mut manager = DeviceManager::new(sysfs_nodes, r_node, Vec::new());
+    let mut manager = DeviceManager::new(control);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
     let bus_state: Arc<Mutex<BusState>> = Arc::new(Mutex::new(BusState::default()));

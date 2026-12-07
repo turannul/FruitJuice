@@ -3,6 +3,10 @@
 - **Driver** (`fruitjuice-dkms`): creates a dummy device in `/sys/class/power_supply` so UPower can track it.
 - **Daemon** (`fruitjuiced`): fills the information in over Wi-Fi using `netmuxd`.
 
+The driver exposes a single control device at `/dev/fruitjuice`. The daemon package
+ships a udev rule that grants the active local user access to it, so the daemon can
+keep running as a user service.
+
 ## Requirements
 
 - DKMS and the headers for your running kernel

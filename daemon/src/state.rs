@@ -2,13 +2,15 @@ use crate::battery::{BatteryStats, query_battery, spawn_battery_observer};
 use crate::companion::{
     CompanionDeviceData, mask_udid, query_all_companions, query_companion_battery,
 };
+use crate::power_supply::apply;
 use crate::snapshot::DeviceSnapshot;
-use crate::sysfs::{SysfsDeviceUpdate, SysfsNodes, remove_sysfs_device, update_from_snapshot};
 use idevice::IdeviceService;
 use idevice::provider::UsbmuxdProvider;
 use idevice::services::lockdown::LockdownClient;
 use idevice::usbmuxd::UsbmuxdAddr;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -36,6 +38,56 @@ pub struct DeviceInfo {
     pub class: String,
     pub os_version: String,
     pub product_type: String,
+}
+
+/*
+ * The sysfs name is the UDID with the project prefix: it identifies the device
+ * in UPower and stays stable across restarts. The module sets no_thermal, so
+ * the name is not length capped by thermal-zone registration.
+ */
+pub fn sysfs_name_for(class: &str, udid: &str) -> String {
+    format!("fj_{class}_{udid}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sysfs_name_for;
+
+    #[test]
+    fn sysfs_names_carry_the_full_udid() {
+        for udid in [
+            "00008120-001A35C13A0BC01E",
+            "a-very-long-udid-that-goes-on-and-on-and-on-and-on-forever",
+            "short",
+        ] {
+            assert_eq!(sysfs_name_for("iPhone", udid), format!("fj_iPhone_{udid}"));
+        }
+    }
+
+    #[test]
+    fn sysfs_names_are_stable_and_distinct() {
+        assert_eq!(
+            sysfs_name_for("iPhone", "00008120-001A35C13A0BC01E"),
+            sysfs_name_for("iPhone", "00008120-001A35C13A0BC01E")
+        );
+        assert_ne!(
+            sysfs_name_for("iPhone", "00008120-001A35C13A0BC01E"),
+            sysfs_name_for("Watch", "00008301-188A08323A47402E")
+        );
+    }
+
+    #[test]
+    fn sysfs_names_keep_the_udid_tail() {
+        assert_eq!(
+            sysfs_name_for("iPhone", "00008120-001A35C13A0BC01E"),
+            "fj_iPhone_00008120-001A35C13A0BC01E"
+        );
+        assert_eq!(
+            sysfs_name_for("Watch", "00008301-188A08323A47402E"),
+            "fj_Watch_00008301-188A08323A47402E"
+        );
+        assert_eq!(sysfs_name_for("iPad", "short"), "fj_iPad_short");
+    }
 }
 
 pub async fn query_device_info(
@@ -173,25 +225,6 @@ pub struct DeviceState {
 }
 
 impl DeviceState {
-    pub fn to_sysfs_update<'a>(
-        &'a self,
-        udid: &'a str,
-        stats: &'a BatteryStats,
-    ) -> SysfsDeviceUpdate<'a> {
-        SysfsDeviceUpdate {
-            dev_name: &self.dev_name,
-            class: &self.class,
-            udid,
-            device_name: &self.display_name,
-            device_model: &self.model_readable,
-            model_detail: &self.model_detail,
-            hardware_model: &self.hardware_model,
-            os_version: &self.os_version,
-            product_type: &self.product_type,
-            stats,
-        }
-    }
-
     pub fn log_battery_changes(&mut self, stats: &BatteryStats) {
         let mut changes = Vec::new();
         if stats.cap != self.last_cap {
@@ -209,26 +242,18 @@ impl DeviceState {
     }
 }
 
-pub struct DeviceManager<'a> {
+pub struct DeviceManager {
     devices: HashMap<String, DeviceState>,
     dev_to_udid: HashMap<u32, String>,
-    registered_devices: Vec<String>,
-    sysfs_nodes: SysfsNodes<'a>,
-    remove_node: &'a str,
+    control: File,
 }
 
-impl<'a> DeviceManager<'a> {
-    pub fn new(
-        sysfs_nodes: SysfsNodes<'a>,
-        remove_node: &'a str,
-        initial_registered: Vec<String>,
-    ) -> Self {
+impl DeviceManager {
+    pub fn new(control: File) -> Self {
         Self {
             devices: HashMap::new(),
             dev_to_udid: HashMap::new(),
-            registered_devices: initial_registered,
-            sysfs_nodes,
-            remove_node,
+            control,
         }
     }
 
@@ -242,7 +267,7 @@ impl<'a> DeviceManager<'a> {
         let model_detail = comp_data.model_detail.clone();
         let hw_model = comp_data.hardware_model.clone();
         let class = "Watch".to_string();
-        let dev_name = format!("fj_{}_{}", class, watch_udid);
+        let dev_name = sysfs_name_for(&class, &watch_udid);
 
         let cap = match comp_data.battery_cap {
             0 => match self.devices.get(&watch_udid) {
@@ -261,7 +286,9 @@ impl<'a> DeviceManager<'a> {
 
         if let Some(state) = self.devices.get_mut(&watch_udid) {
             let snapshot = DeviceSnapshot::companion(state, &watch_udid, &stats);
-            update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
+            if let Err(e) = apply(&mut self.control, &snapshot) {
+                eprintln!("[ERR] failed to update {}: {e}", snapshot.sysfs_name);
+            }
             state.log_battery_changes(&stats);
             return;
         }
@@ -289,7 +316,9 @@ impl<'a> DeviceManager<'a> {
             companions: Vec::new(),
         };
         let snapshot = DeviceSnapshot::companion(&new_state, &watch_udid, &stats);
-        update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
+        if let Err(e) = apply(&mut self.control, &snapshot) {
+            eprintln!("[ERR] failed to update {}: {e}", snapshot.sysfs_name);
+        }
         self.devices.insert(watch_udid, new_state);
     }
 
@@ -349,11 +378,9 @@ impl<'a> DeviceManager<'a> {
                     && let Some(stats) = query_battery(&provider).await
                 {
                     let snapshot = DeviceSnapshot::new(state, &udid, &stats);
-                    update_from_snapshot(
-                        &snapshot,
-                        &self.sysfs_nodes,
-                        &mut self.registered_devices,
-                    );
+                    if let Err(e) = apply(&mut self.control, &snapshot) {
+                        eprintln!("[ERR] failed to update {}: {e}", snapshot.sysfs_name);
+                    }
                     state.log_battery_changes(&stats);
                 }
             }
@@ -366,14 +393,14 @@ impl<'a> DeviceManager<'a> {
             .and_then(|s| s.self_reported_model.as_deref());
 
         let model_info = query_device_info(&provider, self_model).await;
-        let dev_name = format!("fj_{}_{}", model_info.class, udid);
+        let dev_name = sysfs_name_for(&model_info.class, &udid);
 
         let Some(stats) = battery_stats else {
             let state = self
                 .devices
                 .entry(udid.clone())
                 .or_insert_with(|| DeviceState {
-                    dev_name: format!("fj_Unknown_{udid}"),
+                    dev_name: sysfs_name_for(&model_info.class, &udid),
                     display_name: String::new(),
                     model_readable: String::new(),
                     model_detail: String::new(),
@@ -429,7 +456,9 @@ impl<'a> DeviceManager<'a> {
             companions: companion_udids,
         };
         let snapshot = DeviceSnapshot::new(&new_state, &udid, &stats);
-        update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
+        if let Err(e) = apply(&mut self.control, &snapshot) {
+            eprintln!("[ERR] failed to update {}: {e}", snapshot.sysfs_name);
+        }
         self.devices.insert(udid.clone(), new_state);
 
         for comp in companions {
@@ -453,11 +482,10 @@ impl<'a> DeviceManager<'a> {
             if let Some(h) = state.observer.take() {
                 h.abort();
             }
-            remove_sysfs_device(
-                &state.dev_name,
-                self.remove_node,
-                &mut self.registered_devices,
-            );
+            let cmd = format!("remove {}\n", state.dev_name);
+            if let Err(e) = self.control.write_all(cmd.as_bytes()) {
+                eprintln!("[ERR] failed to remove {}: {e}", state.dev_name);
+            }
             let comp_list = state.companions.clone();
             self.devices.remove(&udid);
             for c_udid in comp_list {
@@ -466,11 +494,10 @@ impl<'a> DeviceManager<'a> {
                         "[DEL] {} ({})",
                         comp_state.display_name, comp_state.model_readable
                     );
-                    remove_sysfs_device(
-                        &comp_state.dev_name,
-                        self.remove_node,
-                        &mut self.registered_devices,
-                    );
+                    let cmd = format!("remove {}\n", comp_state.dev_name);
+                    if let Err(e) = self.control.write_all(cmd.as_bytes()) {
+                        eprintln!("[ERR] failed to remove {}: {e}", comp_state.dev_name);
+                    }
                 }
             }
             return;
@@ -500,7 +527,9 @@ impl<'a> DeviceManager<'a> {
         let provider = state.provider.clone();
         if let Some(stats) = query_battery(&provider).await {
             let snapshot = DeviceSnapshot::new(state, udid, &stats);
-            update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
+            if let Err(e) = apply(&mut self.control, &snapshot) {
+                eprintln!("[ERR] failed to update {}: {e}", snapshot.sysfs_name);
+            }
             state.log_battery_changes(&stats);
         }
         Some((provider, state.companions.clone()))
@@ -524,7 +553,9 @@ impl<'a> DeviceManager<'a> {
         };
 
         let snapshot = DeviceSnapshot::companion(comp_state, c_udid, &stats);
-        update_from_snapshot(&snapshot, &self.sysfs_nodes, &mut self.registered_devices);
+        if let Err(e) = apply(&mut self.control, &snapshot) {
+            eprintln!("[ERR] failed to update {}: {e}", snapshot.sysfs_name);
+        }
         comp_state.log_battery_changes(&stats);
     }
 
@@ -543,11 +574,10 @@ impl<'a> DeviceManager<'a> {
             if let Some(h) = state.observer.take() {
                 h.abort();
             }
-            remove_sysfs_device(
-                &state.dev_name,
-                self.remove_node,
-                &mut self.registered_devices,
-            );
+            let cmd = format!("remove {}\n", state.dev_name);
+            if let Err(e) = self.control.write_all(cmd.as_bytes()) {
+                eprintln!("[ERR] failed to remove {}: {e}", state.dev_name);
+            }
         }
         self.dev_to_udid.clear();
     }

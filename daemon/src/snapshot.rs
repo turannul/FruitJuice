@@ -96,9 +96,8 @@ impl DeviceSnapshot {
         }
     }
 
-    pub fn companion(state: &DeviceState, parent_udid: &str, stats: &BatteryStats) -> Self {
-        let mut snapshot = Self::new(state, parent_udid, stats);
-        snapshot.parent_udid = Some(parent_udid.to_owned());
+    pub fn companion(state: &DeviceState, udid: &str, stats: &BatteryStats) -> Self {
+        let mut snapshot = Self::new(state, udid, stats);
         snapshot.is_companion = true;
         snapshot.transport = Transport::Detached;
         snapshot.connections = Vec::new();

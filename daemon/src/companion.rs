@@ -276,3 +276,41 @@ pub async fn query_all_companions(provider: &UsbmuxdProvider) -> Vec<CompanionDe
 
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CompanionDeviceData;
+
+    fn companion() -> CompanionDeviceData {
+        CompanionDeviceData {
+            udid: "watch-udid".to_owned(),
+            device_name: "Watch".to_owned(),
+            model_code: "Watch6,1".to_owned(),
+            model_name: "Apple Watch Series 7".to_owned(),
+            model_detail: "N/A".to_owned(),
+            hardware_model: "N/A".to_owned(),
+            product_version: "10.0".to_owned(),
+            serial: "G2GR63LR97".to_owned(),
+            battery_cap: 66,
+            is_charging: false,
+        }
+    }
+
+    #[test]
+    fn companion_udids_survive_path_building_as_distinct_segments() {
+        let c = companion();
+        // A companion is published nested under its phone: the path is built
+        // from the parent's UDID then the companion's own. Passing the
+        // companion's UDID as its own parent used to collapse both onto one
+        // path, so the two must stay distinct.
+        let nested = crate::object_path::device(&c.udid, Some("parent-udid"));
+        assert_eq!(
+            nested.as_deref(),
+            Some("/xyz/turannul/fruitjuice/Devices/parent_udid/watch_udid")
+        );
+        assert_ne!(
+            nested.as_deref(),
+            crate::object_path::device(&c.udid, Some(&c.udid)).as_deref()
+        );
+    }
+}

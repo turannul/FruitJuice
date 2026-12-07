@@ -185,7 +185,7 @@ impl BatteryStats {
             is_wireless: false,
             serial,
             self_reported_model: model,
-            present: false,
+            present: true,
             capacity_level: 0,
             health_mode: 0,
             temperature_c: None,
@@ -757,6 +757,15 @@ mod tests {
         assert!(
             !battery_installed(&plist::Dictionary::new()),
             "an unqueried battery must not claim to be present"
+        );
+    }
+
+    #[test]
+    fn a_reporting_companion_is_present() {
+        let stats = BatteryStats::companion_synthetic(66, false, "G2GR63LR97".to_owned(), None);
+        assert!(
+            stats.present,
+            "a companion reporting capacity is an installed battery"
         );
     }
 

@@ -153,7 +153,7 @@ impl DeviceObject {
     }
 
     #[zbus(property)]
-    async fn serial_number(&self) -> String {
+    async fn battery_serial(&self) -> String {
         self.read_field_or_else(String::new, |d| d.battery.serial.clone())
     }
 
