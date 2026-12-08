@@ -290,7 +290,7 @@ mod tests {
             model_detail: "N/A".to_owned(),
             hardware_model: "N/A".to_owned(),
             product_version: "10.0".to_owned(),
-            serial: "G2GR63LR97".to_owned(),
+            serial: "TESTWATCHSERIAL".to_owned(),
             battery_cap: 66,
             is_charging: false,
         }
@@ -299,10 +299,6 @@ mod tests {
     #[test]
     fn companion_udids_survive_path_building_as_distinct_segments() {
         let c = companion();
-        // A companion is published nested under its phone: the path is built
-        // from the parent's UDID then the companion's own. Passing the
-        // companion's UDID as its own parent used to collapse both onto one
-        // path, so the two must stay distinct.
         let nested = crate::object_path::device(&c.udid, Some("parent-udid"));
         assert_eq!(
             nested.as_deref(),

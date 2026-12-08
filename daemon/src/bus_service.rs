@@ -197,7 +197,10 @@ impl BusService {
             if !devices.iter().any(|d| d.udid == old.udid)
                 && let Some(path) = old.object_path()
             {
-                self.remove_object(&path).await?;
+                if let Err(e) = self.remove_object(&path).await {
+                    eprintln!("[ERR] stale object left at {path}: {e}");
+                    continue;
+                }
                 self.signal_device_removed(&path).await;
             }
         }
@@ -324,18 +327,19 @@ impl BusService {
         SignalEmitter::new(&self.connection, ROOT_PATH).ok()
     }
 
-    async fn remove_object(&self, path: &str) -> zbus::Result<()> {
-        let object_path = ObjectPath::try_from(path)?;
-        if !self
-            .connection
-            .object_server()
-            .remove::<DeviceObject, _>(&object_path)
-            .await?
-        {
-            self.connection
-                .object_server()
-                .remove::<CompanionObject, _>(&object_path)
-                .await?;
+    async fn remove_object(&self, path: &str) -> Result<(), String> {
+        let object_path =
+            ObjectPath::try_from(path).map_err(|e| format!("bad object path {path}: {e}"))?;
+        let server = self.connection.object_server();
+        for result in [
+            server.remove::<DeviceObject, _>(&object_path).await,
+            server.remove::<CompanionObject, _>(&object_path).await,
+        ] {
+            match result {
+                Err(zbus::Error::InterfaceNotFound) => {}
+                Err(e) => return Err(format!("failed to remove {path}: {e}")),
+                Ok(_) => {}
+            }
         }
         Ok(())
     }

@@ -28,3 +28,32 @@ pub fn is_safe_segment(segment: &str) -> bool {
 pub fn sanitize(udid: &str) -> String {
     udid.replace('_', "__").replace('-', "_")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::device;
+
+    #[test]
+    fn a_companion_is_nested_under_its_parent() {
+        assert_eq!(
+            device("watch-udid", Some("phone-udid")).as_deref(),
+            Some("/xyz/turannul/fruitjuice/Devices/phone_udid/watch_udid")
+        );
+    }
+
+    #[test]
+    fn a_parentless_device_is_not_nested() {
+        assert_eq!(
+            device("phone-udid", None).as_deref(),
+            Some("/xyz/turannul/fruitjuice/Devices/phone_udid")
+        );
+    }
+
+    #[test]
+    fn nesting_reuses_the_same_udid_stays_distinct_from_none() {
+        assert_ne!(
+            device("watch-udid", Some("watch-udid")),
+            device("watch-udid", None)
+        );
+    }
+}

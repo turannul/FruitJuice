@@ -40,11 +40,6 @@ pub struct DeviceInfo {
     pub product_type: String,
 }
 
-/*
- * The sysfs name is the UDID with the project prefix: it identifies the device
- * in UPower and stays stable across restarts. The module sets no_thermal, so
- * the name is not length capped by thermal-zone registration.
- */
 pub fn sysfs_name_for(class: &str, udid: &str) -> String {
     format!("fj_{class}_{udid}")
 }
@@ -56,7 +51,7 @@ mod tests {
     #[test]
     fn sysfs_names_carry_the_full_udid() {
         for udid in [
-            "00008120-001A35C13A0BC01E",
+            "0000DEAD-BEEF00001E",
             "a-very-long-udid-that-goes-on-and-on-and-on-and-on-forever",
             "short",
         ] {
@@ -67,24 +62,24 @@ mod tests {
     #[test]
     fn sysfs_names_are_stable_and_distinct() {
         assert_eq!(
-            sysfs_name_for("iPhone", "00008120-001A35C13A0BC01E"),
-            sysfs_name_for("iPhone", "00008120-001A35C13A0BC01E")
+            sysfs_name_for("iPhone", "0000DEAD-BEEF00001E"),
+            sysfs_name_for("iPhone", "0000DEAD-BEEF00001E")
         );
         assert_ne!(
-            sysfs_name_for("iPhone", "00008120-001A35C13A0BC01E"),
-            sysfs_name_for("Watch", "00008301-188A08323A47402E")
+            sysfs_name_for("iPhone", "0000DEAD-BEEF00001E"),
+            sysfs_name_for("Watch", "0000DEAD-BEEF00012E")
         );
     }
 
     #[test]
     fn sysfs_names_keep_the_udid_tail() {
         assert_eq!(
-            sysfs_name_for("iPhone", "00008120-001A35C13A0BC01E"),
-            "fj_iPhone_00008120-001A35C13A0BC01E"
+            sysfs_name_for("iPhone", "0000DEAD-BEEF00001E"),
+            "fj_iPhone_0000DEAD-BEEF00001E"
         );
         assert_eq!(
-            sysfs_name_for("Watch", "00008301-188A08323A47402E"),
-            "fj_Watch_00008301-188A08323A47402E"
+            sysfs_name_for("Watch", "0000DEAD-BEEF00012E"),
+            "fj_Watch_0000DEAD-BEEF00012E"
         );
         assert_eq!(sysfs_name_for("iPad", "short"), "fj_iPad_short");
     }

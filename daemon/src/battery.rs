@@ -715,7 +715,6 @@ mod tests {
 
     #[test]
     fn power_now_reads_nested_battery_power() {
-        // The live value lives under BatteryData, not at the top level.
         let battery = dict(&[
             ("BatteryPower", plist::Value::from(-192)),
             ("Voltage", plist::Value::from(3703)),
@@ -762,7 +761,7 @@ mod tests {
 
     #[test]
     fn a_reporting_companion_is_present() {
-        let stats = BatteryStats::companion_synthetic(66, false, "G2GR63LR97".to_owned(), None);
+        let stats = BatteryStats::companion_synthetic(66, false, "TESTWATCHSERIAL".to_owned(), None);
         assert!(
             stats.present,
             "a companion reporting capacity is an installed battery"
